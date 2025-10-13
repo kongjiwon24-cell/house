@@ -1,437 +1,533 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
-import Link from "next/link";
-import { useRouter } from "next/navigation";
-import styled from "styled-components";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { Stage, Layer, Rect, Group, Text, Transformer } from "react-konva";
+import Konva from "konva";
 
-/* ================= types ================= */
-type Region = {
-  id: string;
+// ------------------------ Types ------------------------------
+type ID = string;
+
+type Zone = {
+  id: ID;
   name: string;
-  areaText: string;
-  x: number; y: number; w: number; h: number;
-  rotate: 0 | 90 | 180 | 270;
-};
-type ObjType =
-  | "door" | "window" | "bed" | "sofa" | "table"
-  | "sink" | "closet" | "plant" | "chair" | "etc";
-type ObjItem = {
-  id: string; type: ObjType; x: number; y: number; w: number; h: number; rotate?: 0|90|180|270;
+  areaM2: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  rotation: number;
+  fill: string;
 };
 
-/* ================= utils ================= */
-const makeId = () => Math.random().toString(36).slice(2, 9);
-const clamp = (v: number, min: number, max: number) => Math.min(max, Math.max(min, v));
-type Rect = { left: number; top: number; right: number; bottom: number };
-const toRect = (x:number,y:number,w:number,h:number): Rect => ({ left:x, top:y, right:x+w, bottom:y+h });
-const rectsOverlap = (a:Rect,b:Rect) =>
-  a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+type ObjKind = "door" | "window" | "sink" | "fridge" | "sofa" | "desk";
 
-/* ================= page ================= */
-type Props = { params: { inspectionId: string } };
+type FPObject = {
+  id: ID;
+  kind: ObjKind;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  rotation: number;
+  fill: string;
+  zoneId?: ID;
+};
 
-export default function FloorplanPage({ params }: Props) {
-  const { inspectionId } = params;
-  const router = useRouter();
+type Selection = { type: "zone" | "object"; id: ID } | null;
 
-  const storageKey = useMemo(() => `floorplan:${inspectionId}`, [inspectionId]);
+// ------------------------ Constants --------------------------
+const CANVAS_W = 360;
+const CANVAS_H = 560;
+const ZONE_COLOR = "#ffffff";
+const OBJ_COLOR = "#ffffff";
+const WALL = "#111111";
+const SCALE_PX_PER_M = 40;
+const SNAP_THRESHOLD = 8;
 
-  const [regions, setRegions] = useState<Region[]>([]);
-  const [objects, setObjects] = useState<ObjItem[]>([]);
+const DEFAULT_OBJECT_SPECS: Record<ObjKind, { w: number; h: number }> = {
+  door:   { w: 0.9 * SCALE_PX_PER_M,  h: 2.1 * SCALE_PX_PER_M },
+  window: { w: 1.2 * SCALE_PX_PER_M,  h: 0.2 * SCALE_PX_PER_M },
+  sink:   { w: 1.0 * SCALE_PX_PER_M,  h: 0.6 * SCALE_PX_PER_M },
+  fridge: { w: 0.7 * SCALE_PX_PER_M,  h: 0.7 * SCALE_PX_PER_M },
+  sofa:   { w: 2.0 * SCALE_PX_PER_M,  h: 0.9 * SCALE_PX_PER_M },
+  desk:   { w: 1.2 * SCALE_PX_PER_M,  h: 0.6 * SCALE_PX_PER_M },
+};
+
+// ------------------------ Helpers ----------------------------
+const uid = () => Math.random().toString(36).slice(2, 9);
+
+function areaToSquareWH(areaM2: number) {
+  const sideM = Math.sqrt(Math.max(1, areaM2));
+  const sidePx = sideM * SCALE_PX_PER_M;
+  return { w: sidePx, h: sidePx };
+}
+
+function rectEdges(x: number, y: number, w: number, h: number) {
+  return { left: x, right: x + w, top: y, bottom: y + h };
+}
+
+function snapToZones(
+  moving: { x: number; y: number; w: number; h: number },
+  zones: Zone[],
+  excludeId?: ID
+) {
+  let { x, y } = moving;
+  const m = rectEdges(x, y, moving.w, moving.h);
+
+  zones.forEach((z) => {
+    if (z.id === excludeId) return;
+    const e = rectEdges(z.x, z.y, z.width, z.height);
+    if (Math.abs(m.left - e.right) <= SNAP_THRESHOLD) x = e.right;
+    if (Math.abs(m.right - e.left) <= SNAP_THRESHOLD) x = e.left - moving.w;
+    if (Math.abs(m.left - e.left) <= SNAP_THRESHOLD) x = e.left;
+    if (Math.abs(m.right - e.right) <= SNAP_THRESHOLD) x = e.right - moving.w;
+    if (Math.abs(m.top - e.bottom) <= SNAP_THRESHOLD) y = e.bottom;
+    if (Math.abs(m.bottom - e.top) <= SNAP_THRESHOLD) y = e.top - moving.h;
+    if (Math.abs(m.top - e.top) <= SNAP_THRESHOLD) y = e.top;
+    if (Math.abs(m.bottom - e.bottom) <= SNAP_THRESHOLD) y = e.bottom - moving.h;
+  });
+
+  return { x, y };
+}
+
+function clampObjectInsideZone(obj: FPObject, zone?: Zone) {
+  if (!zone) return { x: obj.x, y: obj.y };
+  const grid = 10;
+  let x = Math.min(Math.max(obj.x, zone.x), zone.x + zone.width - obj.width);
+  let y = Math.min(Math.max(obj.y, zone.y), zone.y + zone.height - obj.height);
+  x = Math.round(x / grid) * grid;
+  y = Math.round(y / grid) * grid;
+  return { x, y };
+}
+
+function pointInZone(px: number, py: number, z: Zone) {
+  return px >= z.x && px <= z.x + z.width && py >= z.y && py <= z.y + z.height;
+}
+
+// ------------------------ Page -------------------------------
+export default function FloorplanPage() {
+  const [zones, setZones] = useState<Zone[]>([]);
+  const [objects, setObjects] = useState<FPObject[]>([]);
+  const [selection, setSelection] = useState<Selection>(null);
+
   const [showPalette, setShowPalette] = useState(false);
-  const [showRegionModal, setShowRegionModal] = useState(false);
+  const [isZoneModalOpen, setZoneModalOpen] = useState(false);
+  const [zoneForm, setZoneForm] = useState({ name: "", areaM2: 0 });
 
-  const [selected, setSelected] = useState<{kind:"region"|"object"; id:string} | null>(null);
+  const stageRef = useRef<Konva.Stage>(null);
+  const selectedTrRef = useRef<Konva.Transformer>(null);
 
-  // 옵션 시트(편집/회전/삭제)
-  const [optionFor, setOptionFor] = useState<string | null>(null);
-  const [editName, setEditName] = useState("");
-  const [editArea, setEditArea] = useState("");
+  const [tbPos, setTbPos] = useState<{ top: number; left: number } | null>(null);
 
-  // 구역 추가 모달 입력
-  const [regionName, setRegionName] = useState("거실");
-  const [regionArea, setRegionArea] = useState("22m²");
-
-  // 드래그
-  const dragRef = useRef<{
-    kind: "region"|"object"|null; id: string|null;
-    offsetX: number; offsetY: number;
-    lastSafeX: number; lastSafeY: number;
-    moved: boolean;
-  }>({ kind:null, id:null, offsetX:0, offsetY:0, lastSafeX:0, lastSafeY:0, moved:false });
-
-  const canvasRef = useRef<HTMLDivElement>(null);
-
-  /* ---------- load ---------- */
-  useEffect(() => {
-    try {
-      const raw = localStorage.getItem(storageKey);
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        setRegions(parsed.regions ?? []);
-        setObjects(parsed.objects ?? []);
-      } else {
-        setRegions([]); setObjects([]);
-      }
-    } catch {}
-  }, [storageKey]);
-
-  const save = () => {
-    localStorage.setItem(storageKey, JSON.stringify({ regions, objects }));
-    alert("평면도를 저장했습니다.");
+  // 항상 재선택되도록 공통 함수
+  const selectAndShow = (type: "zone" | "object", id: ID) => {
+    setSelection({ type, id });
+    requestAnimationFrame(() => positionPopover());
   };
 
-  /* ---------- keyboard: rotate / delete ---------- */
+  // 선택된 Konva 노드
+  const selectedKonvaNode = useMemo(() => {
+    if (!selection) return null;
+    const stage = stageRef.current;
+    if (!stage) return null;
+    const layer = stage.findOne("#layer-main") as Konva.Layer;
+    if (!layer) return null;
+    const node = layer.findOne(`#node-${selection.type}-${selection.id}`);
+    return node || null;
+  }, [selection]);
+
+  // Transformer + 위치 동기화
+  useEffect(() => {
+    const tr = selectedTrRef.current;
+    if (tr && selectedKonvaNode && selection) {
+      tr.nodes([selectedKonvaNode as any]);
+      tr.getLayer()?.batchDraw();
+      setTimeout(() => positionPopover(), 10);
+    } else if (tr) {
+      tr.nodes([]);
+      tr.getLayer()?.batchDraw();
+      setTbPos(null);
+    }
+  }, [selectedKonvaNode, selection]);
+
+  useEffect(() => {
+    if (selection) setTimeout(() => positionPopover(), 50);
+    else setTbPos(null);
+  }, [selection]);
+
+  useEffect(() => {
+    const onResize = () => positionPopover();
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (!selected) return;
-      if (e.key === "Delete" || e.key === "Backspace") {
-        e.preventDefault();
-        removeSelected();
-      }
-      if (e.key.toLowerCase() === "r") {
-        e.preventDefault();
-        selected.kind === "region" ? rotateRegion(selected.id, 90) : rotateObject(selected.id, 90);
-      }
+      if (e.key === "Delete" || e.key === "Backspace") handleDelete();
+      if (e.key === "Escape") setSelection(null);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [selected]);
+  }, [selection]);
 
-  /* ---------- helpers ---------- */
-  const findFreeSpot = (w:number,h:number) => {
-    const c = canvasRef.current?.getBoundingClientRect();
-    const cw = (c?.width ?? 420);
-    const ch = (c?.height ?? 420);
-    const pad = 0;                 // 🔄 내부 테두리 제거 → 패딩 0
-    const step = 10;
-    for (let y=pad; y<=ch-h; y+=step) {
-      for (let x=pad; x<=cw-w; x+=step) {
-        const cand = toRect(x,y,w,h);
-        if (!regions.some(r => rectsOverlap(cand, toRect(r.x,r.y,r.w,r.h)))) return {x,y};
-      }
+  const positionPopover = () => {
+    if (!stageRef.current || !selectedKonvaNode || !selection) return;
+    try {
+      const rect = (selectedKonvaNode as any).getClientRect({ skipTransform: false });
+      const container = stageRef.current.container().getBoundingClientRect();
+      const left = container.left + rect.x + rect.width / 2;
+      const top = container.top + rect.y - 8;
+      setTbPos({ top, left });
+    } catch {
+      const container = stageRef.current.container().getBoundingClientRect();
+      setTbPos({ top: container.top + 100, left: container.left + container.width / 2 });
     }
-    return {x:pad,y:pad};
   };
 
-  const addRegion = () => {
-    const w = 160, h = 100;
-    const { x, y } = findFreeSpot(w, h);
-    const id = makeId();
-    setRegions(p => [...p, { id, name: regionName || "구역", areaText: regionArea || "", x, y, w, h, rotate: 0 }]);
-    setShowRegionModal(false);
-    setSelected({ kind: "region", id });
+  const handleDelete = () => {
+    if (!selection) return;
+    if (selection.type === "zone") setZones((zs) => zs.filter((z) => z.id !== selection.id));
+    else setObjects((os) => os.filter((o) => o.id !== selection.id));
+    setSelection(null);
   };
 
-  const addObject = (type: ObjType) => {
-    const c = canvasRef.current?.getBoundingClientRect();
-    const cx = (c?.width ?? 420) / 2, cy = (c?.height ?? 420) / 2;
-    const base: Record<ObjType, { w:number; h:number }> = {
-      door:{w:36,h:16}, window:{w:60,h:12}, bed:{w:70,h:40}, sofa:{w:70,h:30},
-      table:{w:54,h:34}, sink:{w:50,h:26}, closet:{w:40,h:30},
-      plant:{w:22,h:22}, chair:{w:26,h:26}, etc:{w:30,h:30},
-    };
-    const sz = base[type];
-    const id = makeId();
-    setObjects(p => [...p, { id, type, x: cx - sz.w/2, y: cy - sz.h/2, w: sz.w, h: sz.h, rotate: 0 }]);
-    setShowPalette(false);
-    setSelected({ kind:"object", id });
-  };
-
-  const removeSelected = () => {
-    if (!selected) return;
-    if (selected.kind === "region") setRegions(rs => rs.filter(r => r.id !== selected.id));
-    else setObjects(os => os.filter(o => o.id !== selected.id));
-    setSelected(null);
-    setOptionFor(null);
-  };
-
-  const rotateRegion = (id:string, deg:90|180|270) => {
-    setRegions(prev => prev.map(r => {
-      if (r.id !== id) return r;
-      const next = ((r.rotate + deg) % 360) as Region["rotate"];
-      const swap = deg % 180 !== 0;
-      return { ...r, rotate: next, w: swap ? r.h : r.w, h: swap ? r.w : r.h };
-    }));
-  };
-  const rotateObject = (id:string, deg:90|180|270) => {
-    setObjects(prev => prev.map(o => {
-      if (o.id !== id) return o;
-      const next = (((o.rotate ?? 0) + deg) % 360) as ObjItem["rotate"];
-      const swap = deg % 180 !== 0;
-      return { ...o, rotate: next, w: swap ? o.h : o.w, h: swap ? o.w : o.h };
-    }));
-  };
-
-  /* ---------- drag ---------- */
-  const onMouseDown = (e:React.MouseEvent, kind:"region"|"object", id:string) => {
-    const rect = (e.currentTarget as HTMLDivElement).getBoundingClientRect();
-    dragRef.current = {
-      kind, id,
-      offsetX: e.clientX - rect.left,
-      offsetY: e.clientY - rect.top,
-      lastSafeX: (kind === "region" ? regions.find(r=>r.id===id)!.x : objects.find(o=>o.id===id)!.x),
-      lastSafeY: (kind === "region" ? regions.find(r=>r.id===id)!.y : objects.find(o=>o.id===id)!.y),
-      moved:false,
-    };
-    setSelected({ kind, id });
-    setOptionFor(null);
-  };
-
-  const onMouseMove = (e:React.MouseEvent) => {
-    const d = dragRef.current;
-    if (!d.kind || !d.id) return;
-    const c = canvasRef.current?.getBoundingClientRect(); if (!c) return;
-
-    const pad = 0; // 🔄 내부 테두리 제거 → 경계 패딩 0
-    const maxX = c.width - pad - 1;
-    const maxY = c.height - pad - 1;
-    const candX = clamp(e.clientX - c.left - d.offsetX, pad, maxX);
-    const candY = clamp(e.clientY - c.top - d.offsetY, pad, maxY);
-
-    if (d.kind === "region") {
-      const cur = regions.find(r => r.id === d.id)!;
-      const rect = toRect(candX, candY, cur.w, cur.h);
-      const collide = regions.some(r => r.id !== cur.id && rectsOverlap(rect, toRect(r.x,r.y,r.w,r.h)));
-      if (!collide) {
-        d.lastSafeX = candX; d.lastSafeY = candY;
-        setRegions(prev => prev.map(r => r.id === cur.id ? { ...r, x:candX, y:candY } : r));
-      } else {
-        setRegions(prev => prev.map(r => r.id === cur.id ? { ...r, x:d.lastSafeX, y:d.lastSafeY } : r));
-      }
+  const handleDuplicate = () => {
+    if (!selection) return;
+    if (selection.type === "zone") {
+      setZones((zs) => {
+        const z = zs.find((v) => v.id === selection.id)!;
+        const copy: Zone = { ...z, id: uid(), x: z.x + 12, y: z.y + 12 };
+        return [...zs, copy];
+      });
     } else {
-      setObjects(prev => prev.map(o => o.id === d.id ? { ...o, x:candX, y:candY } : o));
-      d.lastSafeX = candX; d.lastSafeY = candY;
+      setObjects((os) => {
+        const o = os.find((v) => v.id === selection.id)!;
+        const copy: FPObject = { ...o, id: uid(), x: o.x + 12, y: o.y + 12 };
+        return [...os, copy];
+      });
     }
-    d.moved = true;
+    requestAnimationFrame(() => positionPopover());
   };
 
-  const onMouseUp = () => {
-    const d = dragRef.current;
-    if (d.kind === "region" && !d.moved && selected?.kind === "region" && selected.id === d.id) {
-      const r = regions.find(x => x.id === d.id);
-      if (r) {
-        setEditName(r.name);
-        setEditArea(r.areaText);
-        setOptionFor(r.id);
-      }
-    }
-    dragRef.current = { kind:null, id:null, offsetX:0, offsetY:0, lastSafeX:0, lastSafeY:0, moved:false };
+  const addZone = () => {
+    if (!zoneForm.name.trim() || zoneForm.areaM2 <= 0) return;
+    const { w, h } = areaToSquareWH(zoneForm.areaM2);
+    const id = uid();
+    const z: Zone = {
+      id,
+      name: zoneForm.name.trim(),
+      areaM2: zoneForm.areaM2,
+      x: 40 + zones.length * 8,
+      y: 60 + zones.length * 8,
+      width: Math.round(w),
+      height: Math.round(h),
+      rotation: 0,
+      fill: ZONE_COLOR,
+    };
+    setZones((prev) => [...prev, z]);
+    setZoneModalOpen(false);
+    setZoneForm({ name: "", areaM2: 0 });
+    selectAndShow("zone", id); // 생성 직후 선택
   };
 
-  /* ---------- option sheet actions ---------- */
-  const commitRegionEdit = () => {
-    if (!optionFor) return;
-    setRegions(prev => prev.map(r => r.id === optionFor ? { ...r, name: editName, areaText: editArea } : r));
-    setOptionFor(null);
+  const addObject = (kind: ObjKind) => {
+    const spec = DEFAULT_OBJECT_SPECS[kind];
+    const id = uid();
+    const center = { x: CANVAS_W / 2 - spec.w / 2, y: CANVAS_H / 2 - spec.h / 2 };
+    const host = zones.find((z) => pointInZone(center.x + spec.w / 2, center.y + spec.h / 2, z));
+    let pos = { x: center.x, y: center.y };
+    if (host) pos = clampObjectInsideZone(
+      { id: "tmp", kind, x: center.x, y: center.y, width: spec.w, height: spec.h, rotation: 0, fill: OBJ_COLOR },
+      host
+    );
+
+    const o: FPObject = {
+      id, kind, x: pos.x, y: pos.y,
+      width: Math.round(spec.w), height: Math.round(spec.h),
+      rotation: 0, fill: OBJ_COLOR, zoneId: host?.id
+    };
+    setObjects((prev) => [...prev, o]);
+    setShowPalette(false);
+    selectAndShow("object", id); // 생성 직후 선택
   };
 
-  const optionPos = (() => {
-    if (!optionFor) return null;
-    const r = regions.find(x => x.id === optionFor);
-    if (!r) return null;
-    return { left: r.x + r.w - 6, top: Math.max(6, r.y - 6) };
-  })();
-
+  // ------------------------ Render ----------------------------
   return (
-    <Wrap>
-      {/* header */}
-      <Header>
-        <Back href="/admin/inspections/active">‹</Back>
-        <Title>평면도 그리기</Title>
-        <RightBtns>
-          <Ghost onClick={() => router.back()}>취소</Ghost>
-          <Primary onClick={save}>저장</Primary>
-        </RightBtns>
-      </Header>
+    <div className="shell">
+      {/* Header */}
+      <header className="header">
+        <button className="icon-btn" aria-label="back">←</button>
+        <div className="title">평면도 그리기</div>
+        <div className="header-actions">
+          <button className="chip">취소</button>
+          <button className="chip primary">저장</button>
+        </div>
+      </header>
 
-      {/* canvas */}
-      <Canvas
-        ref={canvasRef}
-        onMouseMove={onMouseMove}
-        onMouseUp={onMouseUp}
-        onMouseLeave={onMouseUp}
-        onClick={() => { setSelected(null); setOptionFor(null); }}
-      >
-        {/* ✅ 검은 테두리 제거됨 */}
-
-        {/* regions */}
-        {regions.map((r) => (
-          <RegionBox
-            key={r.id}
-            data-selected={selected?.kind === "region" && selected.id === r.id ? "" : undefined}
-            style={{ left:r.x, top:r.y, width:r.w, height:r.h, transform:r.rotate?`rotate(${r.rotate}deg)`:undefined }}
-            onMouseDown={(e) => onMouseDown(e, "region", r.id)}
-            onMouseUp={onMouseUp}
+      {/* Canvas Card */}
+      <div className="card">
+        <div className="stage-wrap">
+          <Stage
+            ref={stageRef}
+            width={CANVAS_W}
+            height={CANVAS_H}
+            // ✅ 빈 공간 클릭 시에만 해제: onMouseDown만 사용
+            onMouseDown={(e) => {
+              if (e.target === e.target.getStage()) setSelection(null);
+            }}
           >
-            {/* 글자 역회전(항상 정방향) */}
-            <RegionInner style={{ transform: r.rotate ? `rotate(${-r.rotate}deg)` : undefined }}>
-              <RegionName>{r.name}</RegionName>
-              {r.areaText && <RegionArea>{r.areaText}</RegionArea>}
-            </RegionInner>
-          </RegionBox>
-        ))}
+            <Layer id="layer-main" name="layer-main">
+              {/* 외벽 (클릭 무시) */}
+              <Rect
+                x={6}
+                y={6}
+                width={CANVAS_W - 12}
+                height={CANVAS_H - 12}
+                stroke={WALL}
+                strokeWidth={10}
+                cornerRadius={3}
+                listening={false}
+              />
 
-        {/* objects */}
-        {objects.map((o) => (
-          <Obj
-            key={o.id}
-            data-selected={selected?.kind === "object" && selected.id === o.id ? "" : undefined}
-            data-type={o.type}
-            style={{ left:o.x, top:o.y, width:o.w, height:o.h, transform:o.rotate?`rotate(${o.rotate}deg)`:undefined }}
-            onMouseDown={(e) => onMouseDown(e, "object", o.id)}
-            onMouseUp={onMouseUp}
-          >
-            {iconFor(o.type)}
-          </Obj>
-        ))}
+              {/* Zones */}
+              {zones.map((z) => (
+                <Group
+                  key={z.id}
+                  id={`node-zone-${z.id}`}
+                  x={z.x}
+                  y={z.y}
+                  rotation={z.rotation}
+                  draggable
+                  // ✅ 선택은 onMouseDown / onTap 에서 처리
+                  onMouseDown={(e) => { e.cancelBubble = true; selectAndShow("zone", z.id); }}
+                  onTap={(e) => { e.evt.preventDefault(); e.cancelBubble = true; selectAndShow("zone", z.id); }}
+                  onDragMove={(e) => {
+                    const node = e.target as Konva.Group;
+                    const pos = snapToZones({ x: node.x(), y: node.y(), w: z.width, h: z.height }, zones, z.id);
+                    node.x(pos.x); node.y(pos.y);
+                    positionPopover();
+                  }}
+                  onDragEnd={(e) => {
+                    const node = e.target as Konva.Group;
+                    const { x, y } = node.position();
+                    setZones((zs) => zs.map((it) => (it.id === z.id ? { ...it, x, y } : it)));
+                    positionPopover();
+                  }}
+                >
+                  <Rect
+                    width={z.width}
+                    height={z.height}
+                    stroke={selection?.type === "zone" && selection?.id === z.id ? "#7c3aed" : "#000"}
+                    strokeWidth={selection?.type === "zone" && selection?.id === z.id ? 4 : 3}
+                    fill={selection?.type === "zone" && selection?.id === z.id ? "#f3f4f6" : z.fill}
+                    cornerRadius={2}
+                  />
+                  <Text
+                    text={z.name}
+                    x={z.width / 2}
+                    y={z.height / 2}
+                    align="center"
+                    verticalAlign="middle"
+                    offsetX={z.name.length * 4}
+                    offsetY={8}
+                    fontSize={16}
+                    fill="#111"
+                    rotation={-z.rotation}
+                    listening={false}
+                  />
+                </Group>
+              ))}
 
-        {/* option sheet (region) */}
-        {optionFor && optionPos && (
-          <OptionSheet style={{ left: optionPos.left, top: optionPos.top }} onClick={(e)=>e.stopPropagation()}>
-            <RowLine>
-              <SmallLabel>구역명</SmallLabel>
-              <SmallInput value={editName} onChange={e=>setEditName(e.target.value)} />
-            </RowLine>
-            <RowLine>
-              <SmallLabel>면적</SmallLabel>
-              <SmallInput value={editArea} onChange={e=>setEditArea(e.target.value)} />
-            </RowLine>
-            <BtnRow>
-              <Btn onClick={() => rotateRegion(optionFor, 270)}>↺ 회전</Btn>
-              <Btn onClick={() => rotateRegion(optionFor, 90)}>↻ 회전</Btn>
-              <DangerBtn onClick={() => { setRegions(rs=>rs.filter(r=>r.id!==optionFor)); setOptionFor(null); }}>삭제</DangerBtn>
-            </BtnRow>
-            <SheetActions>
-              <Ghost onClick={() => setOptionFor(null)}>닫기</Ghost>
-              <Primary onClick={commitRegionEdit}>수정 저장</Primary>
-            </SheetActions>
-          </OptionSheet>
-        )}
-      </Canvas>
+              {/* Objects */}
+              {objects.map((o) => (
+                <Group
+                  key={o.id}
+                  id={`node-object-${o.id}`}
+                  x={o.x}
+                  y={o.y}
+                  rotation={o.rotation}
+                  draggable
+                  onMouseDown={(e) => { e.cancelBubble = true; selectAndShow("object", o.id); }}
+                  onTap={(e) => { e.evt.preventDefault(); e.cancelBubble = true; selectAndShow("object", o.id); }}
+                  onDragMove={(e) => {
+                    const node = e.target as Konva.Group;
+                    const cx = node.x() + o.width / 2;
+                    const cy = node.y() + o.height / 2;
+                    const host = zones.find((z) => pointInZone(cx, cy, z));
+                    if (host) {
+                      const { x, y } = clampObjectInsideZone({ ...o, x: node.x(), y: node.y() }, host);
+                      node.x(x); node.y(y);
+                    }
+                    positionPopover();
+                  }}
+                  onDragEnd={(e) => {
+                    const node = e.target as Konva.Group;
+                    let x = node.x(); let y = node.y();
+                    const cx = x + o.width / 2; const cy = y + o.height / 2;
+                    const host = zones.find((z) => pointInZone(cx, cy, z));
+                    if (host) ({ x, y } = clampObjectInsideZone({ ...o, x, y }, host));
+                    setObjects((os) => os.map((it) => (it.id === o.id ? { ...it, x, y, zoneId: host?.id } : it)));
+                    positionPopover();
+                  }}
+                >
+                  <Rect
+                    width={o.width}
+                    height={o.height}
+                    fill={selection?.type === "object" && selection?.id === o.id ? "#f3f4f6" : o.fill}
+                    stroke={selection?.type === "object" && selection?.id === o.id ? "#7c3aed" : "#000"}
+                    strokeWidth={selection?.type === "object" && selection?.id === o.id ? 3 : 2}
+                    cornerRadius={3}
+                  />
+                  <Text
+                    text={o.kind}
+                    x={o.width / 2}
+                    y={o.height / 2}
+                    align="center"
+                    verticalAlign="middle"
+                    offsetX={o.kind.length * 3.5}
+                    offsetY={6}
+                    fontSize={12}
+                    fill="#111"
+                    rotation={-o.rotation}
+                    listening={false}
+                  />
+                </Group>
+              ))}
 
-      {/* bottom bar */}
-      <BottomBar>
-        <Secondary onClick={() => setShowPalette(v=>!v)}>오브젝트</Secondary>
-        <Secondary onClick={() => setShowRegionModal(true)}>구역 추가</Secondary>
-      </BottomBar>
+              <Transformer
+                ref={selectedTrRef}
+                rotateEnabled={false}
+                anchorSize={8}
+                borderStroke="#6b21a8"
+                ignoreStroke={true}
+              />
+            </Layer>
+          </Stage>
 
-      {/* palette */}
+          {/* Action Modal */}
+          {selection && (
+            <div
+              className="action-modal"
+              style={{
+                top: tbPos?.top ?? 100,
+                left: tbPos?.left ?? 180,
+                transform: "translate(-50%, -100%)",
+              }}
+            >
+              <div className="action-title">
+                {selection.type === "zone"
+                  ? zones.find((z) => z.id === selection.id)?.name || "구역"
+                  : objects.find((o) => o.id === selection.id)?.kind || "오브젝트"}
+              </div>
+              <div className="action-row">
+                <button className="action-btn primary" onClick={handleDuplicate}>복제</button>
+                <button className="action-btn danger" onClick={handleDelete}>삭제</button>
+              </div>
+              <div className="action-hint">빈 영역을 클릭하면 선택이 해제돼요</div>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Footer */}
+      <footer className="footer">
+        <button className="btn" onClick={() => setShowPalette((v) => !v)}>오브젝트</button>
+        <button className="btn" onClick={() => setZoneModalOpen(true)}>구역 추가</button>
+      </footer>
+
+      {/* Palette */}
       {showPalette && (
-        <Palette>
-          <PaletteTitle>오브젝트 추가</PaletteTitle>
-          <PaletteList>
-            {paletteItems.map(p => (
-              <PaletteBtn key={p.type} onClick={() => addObject(p.type)}>
-                <IconWrap>{iconFor(p.type)}</IconWrap>
-                <span>{p.label}</span>
-              </PaletteBtn>
-            ))}
-          </PaletteList>
-        </Palette>
+        <aside className="palette">
+          {[
+            { label: "문", kind: "door" as ObjKind },
+            { label: "창문", kind: "window" as ObjKind },
+            { label: "싱크대", kind: "sink" as ObjKind },
+            { label: "가전", kind: "fridge" as ObjKind },
+            { label: "가구", kind: "sofa" as ObjKind },
+            { label: "기타", kind: "desk" as ObjKind },
+          ].map((it) => (
+            <button key={it.kind} className="palette-item" onClick={() => addObject(it.kind)}>
+              {it.label}
+            </button>
+          ))}
+        </aside>
       )}
 
-      {/* region modal */}
-      {showRegionModal && (
-        <ModalShade onClick={() => setShowRegionModal(false)}>
-          <ModalCard onClick={(e)=>e.stopPropagation()}>
-            <ModalTitle>구역 추가</ModalTitle>
-            <Field>
-              <Label>구역명</Label>
-              <Input value={regionName} onChange={e=>setRegionName(e.target.value)} placeholder="거실" />
-            </Field>
-            <Field>
-              <Label>면적</Label>
-              <Input value={regionArea} onChange={e=>setRegionArea(e.target.value)} placeholder="22m²" />
-            </Field>
-            <ModalActions>
-              <Ghost onClick={() => setShowRegionModal(false)}>취소</Ghost>
-              <Primary onClick={addRegion}>추가</Primary>
-            </ModalActions>
-          </ModalCard>
-        </ModalShade>
+      {/* Add Zone Modal */}
+      {isZoneModalOpen && (
+        <div className="overlay" role="dialog" aria-modal="true">
+          <div className="modal">
+            <div className="modal-title">구역명 / 면적</div>
+            <label className="field">
+              <span>구역명</span>
+              <input
+                placeholder="구역명"
+                value={zoneForm.name}
+                onChange={(e) => setZoneForm({ ...zoneForm, name: e.target.value })}
+              />
+            </label>
+            <label className="field">
+              <span>면적</span>
+              <div className="input-suffix">
+                <input
+                  type="number"
+                  placeholder="0"
+                  value={zoneForm.areaM2}
+                  min={0}
+                  onChange={(e) => setZoneForm({ ...zoneForm, areaM2: Number(e.target.value) })}
+                />
+                <em>m²</em>
+              </div>
+            </label>
+            <div className="modal-actions">
+              <button className="btn primary wide" onClick={addZone}>추가</button>
+              <button className="btn ghost wide" onClick={() => setZoneModalOpen(false)}>취소</button>
+            </div>
+          </div>
+        </div>
       )}
-    </Wrap>
+
+      <style jsx>{`
+        .shell{min-height:100vh;background:#f5f5f7;display:flex;flex-direction:column;align-items:center;padding:12px}
+        .header{height:48px;display:flex;align-items:center;justify-content:space-between;gap:8px;width:360px}
+        .icon-btn{border:none;background:#fff;border-radius:10px;padding:6px 10px;box-shadow:0 0 0 1px #e5e7eb;cursor:pointer}
+        .title{font-weight:600}
+        .header-actions{display:flex;gap:8px}
+        .chip{border:1px solid #e5e7eb;background:#f9fafb;border-radius:10px;padding:6px 10px;font-size:12px}
+        .chip.primary{background:#7c3aed;color:#fff;border-color:#7c3aed}
+        .card{width:360px;background:#fff;border:1px solid #e5e7eb;border-radius:12px;padding:8px}
+        .stage-wrap{position:relative;display:flex;justify-content:center}
+        .footer{width:360px;display:flex;gap:12px;justify-content:space-between;margin-top:10px}
+        .btn{flex:1;border:1px solid #e5e7eb;background:#fff;border-radius:10px;padding:10px 12px;cursor:pointer}
+        .btn.primary{background:#7c3aed;color:#fff;border-color:#7c3aed}
+        .btn.ghost{background:#f9fafb}
+        .btn.wide{width:100%}
+
+        .palette{position:fixed;left:12px;top:80px;width:90px;background:#fff;border:1px solid #e5e7eb;border-radius:12px;padding:8px;display:flex;flex-direction:column;gap:8px}
+        .palette-item{border:1px solid #e5e7eb;background:#f9fafb;border-radius:10px;padding:10px;cursor:pointer;text-align:left}
+
+        .overlay{position:fixed;inset:0;background:rgba(0,0,0,.45);display:flex;align-items:center;justify-content:center}
+        .modal{width:300px;background:#fff;border-radius:12px;border:1px solid #e5e7eb;padding:14px;display:flex;flex-direction:column;gap:10px}
+        .modal-title{font-weight:600;margin-bottom:4px}
+        .field{display:flex;align-items:center;justify-content:space-between;gap:10px}
+        .field input{flex:1;border:1px solid #e5e7eb;border-radius:10px;padding:8px}
+        .input-suffix{display:flex;align-items:center;gap:6px;flex:1}
+        .input-suffix em{font-style:normal;color:#6b7280}
+        .modal-actions{display:flex;flex-direction:column;gap:8px;margin-top:6px}
+
+        .action-modal{
+          position:fixed;z-index:30;min-width:180px;background:#fff;
+          border:1px solid #e5e7eb;border-radius:12px;padding:10px;
+          box-shadow:0 10px 24px rgba(0,0,0,.18);
+        }
+        .action-title{font-weight:600;font-size:14px;margin-bottom:8px;color:#111827}
+        .action-row{display:flex;gap:8px}
+        .action-btn{flex:1;height:36px;border:1px solid #e5e7eb;border-radius:8px;background:#f9fafb;cursor:pointer}
+        .action-btn.primary{background:#e7f0ff;border-color:#bfd3ff;color:#1d4ed8}
+        .action-btn.danger{background:#fff1f2;border-color:#fecdd3;color:#dc2626}
+        .action-btn:hover{filter:brightness(0.97)}
+        .action-hint{margin-top:6px;font-size:11px;color:#6b7280}
+      `}</style>
+    </div>
   );
 }
-
-/* ================= palette/icon ================= */
-const paletteItems: Array<{ type: ObjType; label: string }> = [
-  { type:"door", label:"문" }, { type:"window", label:"창문" },
-  { type:"bed", label:"침대" }, { type:"sofa", label:"소파" }, { type:"table", label:"테이블" },
-  { type:"chair", label:"의자" }, { type:"closet", label:"가구" },
-  { type:"sink", label:"싱크대" }, { type:"plant", label:"화분" }, { type:"etc", label:"기타" },
-];
-function iconFor(t: ObjType) {
-  switch (t) {
-    case "door": return "🚪"; case "window": return "🪟";
-    case "bed": return "🛏️"; case "sofa": return "🛋️";
-    case "table": return "🛖"; case "chair": return "🪑";
-    case "closet": return "📦"; case "sink": return "🚰"; case "plant": return "🪴";
-    default: return "▫️";
-  }
-}
-
-/* ================= styled ================= */
-const Wrap = styled.div`height:100vh; display:flex; flex-direction:column; background:#f6f7fb;`;
-const Header = styled.div`height:52px; padding:8px 10px; display:flex; align-items:center; gap:10px; background:#fff; border-bottom:1px solid #eee;`;
-const Back = styled(Link)`font-size:22px; color:inherit;`;
-const Title = styled.div`flex:1; font-weight:700;`;
-const RightBtns = styled.div`display:flex; gap:8px;`;
-const Ghost = styled.button`height:32px; padding:0 12px; border:1px solid #ddd; background:#fff; border-radius:10px;`;
-const Primary = styled.button`height:32px; padding:0 12px; background:#7b3fe4; color:#fff; border:none; border-radius:10px; font-weight:700;`;
-
-const Canvas = styled.div`
-  position:relative; flex:1; margin:10px; border-radius:12px; background:#f1f1f5; overflow:hidden;
-`;
-
-const RegionBox = styled.div`
-  position:absolute; background:#fff; border:3px solid #111; border-radius:2px;
-  box-shadow: inset 0 0 0 1px #eee; cursor:grab; user-select:none;
-  &[data-selected]{ outline:2px solid #7b3fe4; }
-`;
-const RegionInner = styled.div`
-  width:100%; height:100%;
-  display:flex; flex-direction:column; align-items:center; justify-content:center; gap:6px;
-`;
-const RegionName = styled.div`font-weight:700;`;
-const RegionArea = styled.div`font-size:12px; color:#666;`;
-
-const Obj = styled.div`
-  position:absolute; display:flex; align-items:center; justify-content:center;
-  background:#fff; border:2px solid #444; border-radius:6px; user-select:none; cursor:move; font-size:16px;
-  &[data-selected]{ outline:2px solid #7b3fe4; }
-  &[data-type="window"]{ background:#e7f2ff; border-style:dashed; }
-  &[data-type="door"]{ background:#fff0e8; }
-`;
-
-const BottomBar = styled.div`height:64px; display:flex; gap:10px; padding:10px; background:#fff; border-top:1px solid #eee;`;
-const Secondary = styled.button`flex:1; height:44px; border:1px solid #ccc; background:#fff; border-radius:12px; font-weight:600;`;
-
-/* 옵션 시트 */
-const OptionSheet = styled.div`
-  position:absolute; transform:translate(-100%, -100%);
-  width:220px; padding:10px; background:#fff; border:1px solid #e6e6e6; border-radius:12px;
-  box-shadow:0 10px 30px rgba(0,0,0,.12); display:flex; flex-direction:column; gap:8px; z-index:10;
-`;
-const RowLine = styled.div`display:flex; align-items:center; gap:8px;`;
-const SmallLabel = styled.div`width:54px; font-size:12px; color:#666;`;
-const SmallInput = styled.input`flex:1; height:30px; border:1px solid #ddd; border-radius:8px; padding:0 8px;`;
-const BtnRow = styled.div`display:flex; gap:8px;`;
-const Btn = styled.button`flex:1; height:30px; border:1px solid #ddd; background:#fff; border-radius:8px;`;
-const DangerBtn = styled(Btn)`border-color:#ffb3b3; background:#ffeaea; color:#d33;`;
-const SheetActions = styled.div`display:flex; justify-content:flex-end; gap:8px;`;
-const Palette = styled.div`position:absolute; left:10px; bottom:74px; width:180px; max-height:60vh; overflow:auto; background:#fff; border:1px solid #e6e6e6; border-radius:12px; padding:10px; box-shadow:0 10px 30px rgba(0,0,0,.08);`;
-const PaletteTitle = styled.div`font-weight:700; margin-bottom:8px;`;
-const PaletteList = styled.div`display:flex; flex-direction:column; gap:6px;`;
-const PaletteBtn = styled.button`display:flex; align-items:center; gap:8px; border:1px solid #eee; background:#fafafa; border-radius:10px; padding:8px; text-align:left;`;
-const IconWrap = styled.span`width:22px; display:inline-flex; justify-content:center;`;
-
-const ModalShade = styled.div`position:fixed; inset:0; background:rgba(0,0,0,.45); display:flex; align-items:center; justify-content:center;`;
-const ModalCard = styled.div`width:320px; background:#fff; border-radius:12px; padding:16px; box-shadow:0 10px 30px rgba(0,0,0,.2);`;
-const ModalTitle = styled.div`font-weight:700; margin-bottom:10px;`;
-const Field = styled.div`display:flex; flex-direction:column; gap:6px; & + & { margin-top:10px; }`;
-const Label = styled.label`font-size:12px; color:#666;`;
-const Input = styled.input`border:1px solid #ddd; border-radius:10px; padding:10px;`;
-const ModalActions = styled.div`display:flex; justify-content:flex-end; gap:8px; margin-top:16px;`;
